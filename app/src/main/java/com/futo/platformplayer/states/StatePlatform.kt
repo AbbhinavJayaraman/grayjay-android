@@ -78,6 +78,19 @@ class StatePlatform {
     private val _cacheExpirationSeconds = 60 * 5;
     private val _cache : LruCache<String, CachedPlatformContent> = LruCache<String, CachedPlatformContent>(VIDEO_CACHE);
 
+    data class SearchKey(
+        val query: String,
+        val type: String?,
+        val sort: String?,
+        val filters: Map<String, List<String>>,
+        val clientIds: List<String>?
+    )
+    private data class CachedSearch(val pager: IPager<IPlatformContent>, val creationTime: Long = System.currentTimeMillis() / 1000)
+    private val searchCache = LruCache<SearchKey, CachedSearch>(50)
+
+    private data class CachedChannel(val channel: IPlatformChannel, val creationTime: Long = System.currentTimeMillis() / 1000)
+    private val channelCache = LruCache<String, CachedChannel>(50)
+
     //Clients
     private val _localClient = LocalClient();
     private val _enabledClientsPersistent = FragmentedStorage.get<StringArrayStorage>("enabledClients");
@@ -597,6 +610,13 @@ class StatePlatform {
     }
 
     fun search(query: String, type: String? = null, sort: String? = null, filters: Map<String, List<String>> = mapOf(), clientIds: List<String>? = null): IPager<IPlatformContent> {
+        val key = SearchKey(query, type, sort, filters, clientIds)
+        val cached = searchCache.get(key)
+        if (cached != null && (System.currentTimeMillis() / 1000 - cached.creationTime) < 300) {
+            Logger.i(TAG, "Platform - search (cached)")
+            return cached.pager
+        }
+
         Logger.i(TAG, "Platform - search");
         val pagers = mutableMapOf<IPager<IPlatformContent>, Float>();
         val clients = if (clientIds != null) getSortedEnabledClient().filter { (if (it is JSClient) it.enableInSearch else true) && clientIds.contains(it.id) }
@@ -614,6 +634,7 @@ class StatePlatform {
 
         val pager = MultiDistributionContentPager(pagers);
         pager.initialize();
+        searchCache.put(key, CachedSearch(pager))
         return pager;
     }
     fun searchPlaylist(query: String, type: String? = null, sort: String? = null, filters: Map<String, List<String>> = mapOf(), clientIds: List<String>? = null): IPager<IPlatformContent> {
@@ -662,10 +683,14 @@ class StatePlatform {
 
         val finishedPager = deferred.map { it.second }.awaitFirstNotNullDeferred() ?: return EmptyPager();
         val toAwait = deferred.filter { it.second != finishedPager.first };
-        return RefreshDistributionContentPager(
+        val pager = RefreshDistributionContentPager(
             listOf(finishedPager.second),
             toAwait.map { it.second },
             toAwait.map { PlaceholderPager(5, { PlatformContentPlaceholder(it.first.id) }) });
+        
+        val key = SearchKey(query, type, sort, filters, clientIds)
+        searchCache.put(key, CachedSearch(pager))
+        return pager;
     }
 
     fun searchChannel(channelUrl: String, query: String, type: String? = null, sort: String? = null, filters: Map<String, List<String>> = mapOf(), clientIds: List<String>? = null): IPager<IPlatformContent> {
@@ -848,13 +873,16 @@ class StatePlatform {
             getEnabledClients().find { !exclude.contains(it.id) && _instantClientPool.getClientPooled(it).isChannelUrl(url) };
 
     fun getChannel(url: String, updateSubscriptions: Boolean = true): Deferred<IPlatformChannel>  {
-        Logger.i(TAG, "Platform - getChannel");
-        val channel = StateSubscriptions.instance.getSubscription(url);
-        return if(channel != null) {
-            _scope.async { getChannelLive(url, updateSubscriptions) }; //_batchTaskGetChannel.execute(channel);
-        } else {
-            _scope.async { getChannelLive(url, updateSubscriptions) };
+        val cached = channelCache.get(url)
+        if (cached != null && (System.currentTimeMillis() / 1000 - cached.creationTime) < 300) {
+            Logger.i(TAG, "Platform - getChannel (cached)");
+            return _scope.async { cached.channel };
         }
+        return _scope.async {
+            val channel = getChannelLive(url, updateSubscriptions);
+            channelCache.put(url, CachedChannel(channel));
+            channel;
+        };
     }
 
     fun getChannelContent(baseClient: IPlatformClient, channelUrl: String, isSubscriptionOptimized: Boolean = false, usePooledClients: Int = 0, type: String? = null): IPager<IPlatformContent> {
@@ -1011,11 +1039,17 @@ class StatePlatform {
     }
 
     fun getChannelLive(url: String, updateSubscriptions: Boolean = true): IPlatformChannel {
+        val cached = channelCache.get(url)
+        if (cached != null && (System.currentTimeMillis() / 1000 - cached.creationTime) < 300) {
+            Logger.i(TAG, "Platform - getChannelLive (cached)");
+            return cached.channel;
+        }
         val channel = getChannelClient(url).getChannel(url);
 
         if(updateSubscriptions && StateSubscriptions.instance.isSubscribed(channel))
             StateSubscriptions.instance.updateSubscriptionChannel(channel);
 
+        channelCache.put(url, CachedChannel(channel))
         return channel
     }
 

@@ -24,6 +24,7 @@ class JSVideoSourceDescriptor : VideoMuxedSourceDescriptor {
             .map { JSSource.fromV8Video(plugin, it as V8ValueObject) }
             .filterNotNull()
             .toTypedArray();
+        JSSource.deobfuscateBatchIfNecessary(plugin, videoSources, emptyArray());
     }
 
     companion object {

@@ -26,7 +26,7 @@ class SourcePluginConfig(
     var version: Int = -1,
 
     val iconUrl: String? = null,
-    var id: String = UUID.randomUUID().toString(),
+    override var id: String = UUID.randomUUID().toString(),
 
     val scriptSignature: String? = null,
     val scriptPublicKey: String? = null,

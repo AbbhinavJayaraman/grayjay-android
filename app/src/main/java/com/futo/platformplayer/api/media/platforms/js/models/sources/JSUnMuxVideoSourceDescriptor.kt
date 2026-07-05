@@ -29,5 +29,6 @@ class JSUnMuxVideoSourceDescriptor: VideoUnMuxedSourceDescriptor {
             .map { JSSource.fromV8Audio(plugin, it as V8ValueObject) }
             .filterNotNull()
             .toTypedArray();
+        JSSource.deobfuscateBatchIfNecessary(plugin, videoSources, audioSources);
     }
 }

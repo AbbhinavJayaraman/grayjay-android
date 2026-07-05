@@ -1,6 +1,7 @@
 package com.futo.platformplayer.engine
 
 interface IV8PluginConfig {
+    val id: String get() = name;
     val name: String;
     val allowEval: Boolean;
     val allowUrls: List<String>;

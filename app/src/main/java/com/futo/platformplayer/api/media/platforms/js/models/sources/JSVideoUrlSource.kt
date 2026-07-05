@@ -38,7 +38,7 @@ open class JSVideoUrlSource(
     override val duration: Long =
         _obj.getOrThrow<Long>(cfg, "duration", ctx)
 
-    private val url: String =
+    var url: String =
         _obj.getOrThrow<String>(cfg, "url", ctx)
 
     override var priority: Boolean =

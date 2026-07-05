@@ -65,6 +65,9 @@ import com.futo.platformplayer.states.StatePlugins
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.OffsetDateTime
@@ -96,6 +99,8 @@ open class JSClient : IPlatformClient {
 
     private var _initialized: Boolean = false;
     private var _enabled: Boolean = false;
+    private val scope = CoroutineScope(Dispatchers.IO);
+    private var _initializeDeferred: Deferred<Unit>? = null;
 
     private val _auth: SourceAuth?;
     private val _captcha: SourceCaptchaData?;
@@ -241,6 +246,15 @@ open class JSClient : IPlatformClient {
     }
 
     override fun initialize() {
+        synchronized(this) {
+            if (_initializeDeferred != null) return
+            _initializeDeferred = scope.async {
+                performInitialization()
+            }
+        }
+    }
+
+    private fun performInitialization() {
         if (_initialized) return
 
         plugin.start();
@@ -283,15 +297,42 @@ open class JSClient : IPlatformClient {
         }
         catch(ex: Throwable) { }
     }
+
     fun ensureEnabled() {
+        var deferred: Deferred<Unit>? = null
+        synchronized(this) {
+            if (_initializeDeferred == null) {
+                initialize()
+            }
+            deferred = _initializeDeferred
+        }
+        deferred?.let {
+            if (!it.isCompleted) {
+                runBlocking {
+                    it.await()
+                }
+            }
+        }
         if(!_enabled)
             enable();
     }
 
     @JSDocs(0, "source.enable()", "Called when the plugin is enabled/started")
     fun enable() = isBusyWith("enable") {
-        if(!_initialized)
-            initialize();
+        var deferred: Deferred<Unit>? = null
+        synchronized(this) {
+            if (_initializeDeferred == null) {
+                initialize()
+            }
+            deferred = _initializeDeferred
+        }
+        deferred?.let {
+            if (!it.isCompleted) {
+                runBlocking {
+                    it.await()
+                }
+            }
+        }
         for(toDeclare in declareOnEnable) {
             plugin.execute("var ${toDeclare.key} = " + Json.encodeToString(toDeclare.value));
         }
@@ -322,6 +363,9 @@ open class JSClient : IPlatformClient {
         if(_initialized)
             _plugin.stop();
         _initialized = false;
+        synchronized(this) {
+            _initializeDeferred = null;
+        }
 
         onDisabled.emit(this);
     }
@@ -818,6 +862,9 @@ open class JSClient : IPlatformClient {
 
     fun <T> isBusyWith(actionName: String, handle: ()->T): T {
         //val busyId = kotlin.random.Random.nextInt(9999);
+        if (actionName != "enable" && actionName != "initialize") {
+            ensureEnabled();
+        }
         return busy {
             try {
                 _busyAction = actionName;

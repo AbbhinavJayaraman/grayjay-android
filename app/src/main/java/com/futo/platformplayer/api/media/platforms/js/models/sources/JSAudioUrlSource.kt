@@ -25,7 +25,7 @@ open class JSAudioUrlSource(
     override val codec: String =
         _obj.getOrThrow<String>(cfg, "codec", ctx)
 
-    private val url: String =
+    var url: String =
         _obj.getOrThrow<String>(cfg, "url", ctx)
 
     override val language: String =

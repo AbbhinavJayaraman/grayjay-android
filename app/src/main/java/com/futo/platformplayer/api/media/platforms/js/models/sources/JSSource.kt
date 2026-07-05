@@ -21,6 +21,8 @@ import com.futo.platformplayer.logging.Logger
 import com.futo.platformplayer.orNull
 import com.futo.platformplayer.requireSourcePlugin
 import com.futo.platformplayer.views.video.datasources.JSHttpDataSource
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 abstract class JSSource {
     protected val _plugin: JSClient;
@@ -32,6 +34,10 @@ abstract class JSSource {
 
     val hasRequestExecutor: Boolean;
     private val _requestExecutor: JSRequest?;
+
+    val obfuscatedSignature: String?;
+    val signatureKey: String?;
+    val jsUrl: String?;
 
     val requiresCustomDatasource: Boolean get() {
         return hasRequestModifier || hasRequestExecutor;
@@ -49,6 +55,9 @@ abstract class JSSource {
         var parsedHasRequestModifier = false;
         var parsedRequestExecutor: JSRequest? = null;
         var parsedHasRequestExecutor = false;
+        var parsedObfuscatedSignature: String? = null;
+        var parsedSignatureKey: String? = null;
+        var parsedJsUrl: String? = null;
         plugin.busy {
             parsedRequestModifier = obj.getOrDefault<V8ValueObject>(_config, "requestModifier", "JSSource.requestModifier", null)?.let {
                 JSRequest(plugin, it, null, null, true);
@@ -59,12 +68,19 @@ abstract class JSSource {
                 JSRequest(plugin, it, null, null, true);
             };
             parsedHasRequestExecutor = parsedRequestExecutor != null || obj.has("getRequestExecutor");
+
+            parsedObfuscatedSignature = obj.getOrDefault<String>(_config, "obfuscatedSignature", "JSSource.obfuscatedSignature", null);
+            parsedSignatureKey = obj.getOrDefault<String>(_config, "signatureKey", "JSSource.signatureKey", null);
+            parsedJsUrl = obj.getOrDefault<String>(_config, "jsUrl", "JSSource.jsUrl", null);
         }
 
         _requestModifier = parsedRequestModifier;
         hasRequestModifier = parsedHasRequestModifier;
         _requestExecutor = parsedRequestExecutor;
         hasRequestExecutor = parsedHasRequestExecutor;
+        obfuscatedSignature = parsedObfuscatedSignature;
+        signatureKey = parsedSignatureKey;
+        jsUrl = parsedJsUrl;
     }
 
     fun getRequestModifier(): IRequestModifier? = _obj.requireSourcePlugin("JSSource.getRequestModifier").busy {
@@ -121,6 +137,47 @@ abstract class JSSource {
         const val TYPE_HLS = "HLSSource";
         const val TYPE_AUDIOURL_WIDEVINE = "AudioUrlWidevineSource"
         const val TYPE_VIDEOURL_WIDEVINE = "VideoUrlWidevineSource"
+
+        fun deobfuscateBatchIfNecessary(client: JSClient, videoSources: Array<IVideoSource>, audioSources: Array<IAudioSource>) {
+            val sourcesWithSigs = (videoSources.filterIsInstance<JSVideoUrlSource>().filter { it.obfuscatedSignature != null } +
+                                  audioSources.filterIsInstance<JSAudioUrlSource>().filter { it.obfuscatedSignature != null })
+            
+            if (sourcesWithSigs.isEmpty()) return
+            
+            val signatures = sourcesWithSigs.map { it.obfuscatedSignature!! }.distinct()
+            val jsUrl = sourcesWithSigs.firstNotNullOfOrNull { it.jsUrl }
+            try {
+                val signaturesJson = Json.encodeToString(signatures)
+                val jsUrlJson = Json.encodeToString<String?>(jsUrl)
+                val resultJson = client.getUnderlyingPlugin().executeString("source.deobfuscateBatch($signaturesJson, $jsUrlJson)")
+                if (resultJson != null) {
+                    val decryptedMap = Json.decodeFromString<Map<String, String>>(resultJson)
+                    for (source in sourcesWithSigs) {
+                        val decryptedSig = decryptedMap[source.obfuscatedSignature]
+                        if (decryptedSig != null) {
+                            val currentUrl = when (source) {
+                                is JSVideoUrlSource -> source.url
+                                is JSAudioUrlSource -> source.url
+                                else -> continue
+                            }
+                            val separator = if (currentUrl.contains("?")) "&" else "?"
+                            val key = source.signatureKey ?: "signature"
+                            var newUrl = currentUrl + separator + key + "=" + decryptedSig
+                            
+                            val newUrlJson = Json.encodeToString(newUrl)
+                            newUrl = client.getUnderlyingPlugin().executeString("source.decryptUrlN($newUrlJson, $jsUrlJson)") ?: newUrl
+                            
+                            when (source) {
+                                is JSVideoUrlSource -> source.url = newUrl
+                                is JSAudioUrlSource -> source.url = newUrl
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Logger.e("JSSource", "Failed to batch deobfuscate signatures", e)
+            }
+        }
 
         fun fromV8VideoNullable(plugin: JSClient, obj: V8Value?) : IVideoSource? {
             obj?.ensureIsBusy();

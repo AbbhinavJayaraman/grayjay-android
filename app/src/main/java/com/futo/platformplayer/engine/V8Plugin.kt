@@ -174,10 +174,15 @@ class V8Plugin {
                 val host = V8Host.getV8Instance();
                 val options = host.jsRuntimeType.getRuntimeOptions();
 
-                _runtime = host.createV8Runtime(options);
+                var runtime = V8RuntimePool.acquire(config.id);
+                if (runtime == null) {
+                    runtime = host.createV8Runtime(options);
+                }
+                val isNew = true;
                 if (!host.isIsolateCreated)
                     throw IllegalStateException("Isolate not created");
 
+                _runtime = runtime;
                 _runtimeMap.put(_runtime!!, this);
 
                 //Setup bridge
@@ -190,26 +195,30 @@ class V8Plugin {
                                 it.globalObject.set(pack.variableName, v8valueObject);
                                 v8valueObject.bind(pack);
                             };
-                        catchScriptErrors("Package Dep[${pack.name}]") {
-                            for (packScript in pack.getScripts())
-                                it.getExecutor(packScript).executeVoid();
+                        if (isNew) {
+                            catchScriptErrors("Package Dep[${pack.name}]") {
+                                for (packScript in pack.getScripts())
+                                    it.getExecutor(packScript).executeVoid();
+                            }
                         }
                     }
 
-                    //Load deps
-                    for (dep in _deps)
-                        catchScriptErrors("Dep[${dep.key}]") {
-                            it.getExecutor(dep.value).executeVoid()
+                    if (isNew) {
+                        //Load deps
+                        for (dep in _deps)
+                            catchScriptErrors("Dep[${dep.key}]") {
+                                it.getExecutor(dep.value).executeVoid()
+                            };
+
+
+                        if (config.allowEval)
+                            it.allowEval(true);
+
+                        //Load plugin
+                        catchScriptErrors("Plugin[${config.name}]") {
+                            it.getExecutor(script).executeVoid()
                         };
-
-
-                    if (config.allowEval)
-                        it.allowEval(true);
-
-                    //Load plugin
-                    catchScriptErrors("Plugin[${config.name}]") {
-                        it.getExecutor(script).executeVoid()
-                    };
+                    }
                     isStopped = false;
                 }
             }
@@ -238,16 +247,7 @@ class V8Plugin {
                 _runtime?.let {
                     _runtimeMap.remove(it);
                     _runtime = null;
-                    if(!it.isClosed && !it.isDead) {
-                        try {
-                            it.close();
-                        }
-                        catch(ex: JavetException) {
-                            //In case race conditions are going on, already closed runtimes are fine.
-                            if(ex.message?.contains("Runtime is already closed") != true)
-                                throw ex;
-                        }
-                    }
+                    V8RuntimePool.release(config.id, it);
                     Logger.i(TAG, "Stopped plugin [${config.name}]");
                 };
             }
