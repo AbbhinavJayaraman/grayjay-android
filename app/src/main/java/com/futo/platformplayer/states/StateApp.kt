@@ -39,6 +39,7 @@ import com.futo.platformplayer.background.BackgroundWorker
 import com.futo.platformplayer.casting.StateCasting
 import com.futo.platformplayer.constructs.Event0
 import com.futo.platformplayer.constructs.Event1
+import com.futo.platformplayer.engine.V8RuntimePool
 import com.futo.platformplayer.engine.exceptions.ScriptCaptchaRequiredException
 import com.futo.platformplayer.fragment.mainactivity.main.HomeFragment
 import com.futo.platformplayer.fragment.mainactivity.main.SettingsFragment
@@ -581,6 +582,9 @@ class StateApp {
         }
         StatePayment.instance.initialize();
 
+        Logger.i(TAG, "MainApp Starting: Pre-warming [V8]");
+        V8RuntimePool.prewarm();
+
         Logger.i(TAG, "MainApp Starting: Initializing [Polycentric]");
         StatePolycentric.instance.load(context);
 
@@ -957,6 +961,7 @@ class StateApp {
         StateCasting.instance.stop();
         StateSync.instance.stop();
         StatePlayer.dispose();
+        V8RuntimePool.drain();
         Companion.dispose();
         _fileLogConsumer?.close();
     }

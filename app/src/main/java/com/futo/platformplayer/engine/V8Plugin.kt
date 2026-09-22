@@ -174,9 +174,15 @@ class V8Plugin {
                 val host = V8Host.getV8Instance();
                 val options = host.jsRuntimeType.getRuntimeOptions();
 
-                _runtime = host.createV8Runtime(options);
-                if (!host.isIsolateCreated)
-                    throw IllegalStateException("Isolate not created");
+                //A pre-warmed runtime is a fresh, unused one, so it still needs the full
+                //package/dependency/script load below; the pool only saves isolate creation.
+                var runtime = V8RuntimePool.acquire();
+                if (runtime == null) {
+                    runtime = host.createV8Runtime(options);
+                    if (!host.isIsolateCreated)
+                        throw IllegalStateException("Isolate not created");
+                }
+                _runtime = runtime;
 
                 _runtimeMap.put(_runtime!!, this);
 
