@@ -450,11 +450,22 @@ class StatePlatform {
                 synchronized(_clientsLock) {
                     removed = _enabledClients.toMutableList();
                     _enabledClients.clear();
+                    //Kick off initialization for every newly selected client first. initialize()
+                    //returns immediately, so the plugins load in parallel rather than one after
+                    //another, while awaitInitialized() below still surfaces each failure on its
+                    //own client.
+                    val selected = ArrayList<Pair<IPlatformClient, Boolean>>(ids.size);
                     for (id in ids) {
                         val client = getClient(id);
+                        val isNew = !removed.removeIf { it == client };
+                        if (isNew)
+                            client.initialize();
+                        selected.add(Pair(client, isNew));
+                    }
+                    for ((client, isNew) in selected) {
                         try {
-                            if (!removed.removeIf { it == client })
-                                client.initialize();
+                            if (isNew)
+                                client.awaitInitialized();
                             _enabledClients.add(client);
                         }
                         catch(ex: Exception) {

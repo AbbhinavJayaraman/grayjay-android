@@ -63,7 +63,11 @@ import com.futo.platformplayer.states.StateAnnouncement
 import com.futo.platformplayer.states.StatePlatform
 import com.futo.platformplayer.states.StatePlugins
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -96,6 +100,14 @@ open class JSClient : IPlatformClient {
 
     private var _initialized: Boolean = false;
     private var _enabled: Boolean = false;
+
+    private val _initializeLock = Object();
+    //SupervisorJob: a plugin that fails to initialize must not cancel this client's scope, which
+    //would leave every later initialize() returning an already cancelled deferred.
+    private val _initializeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO);
+    private var _initializeDeferred: Deferred<Unit>? = null; //Guarded by _initializeLock
+    @Volatile private var _initializeCompleted: Boolean = false;
+    @Volatile private var _initializingThread: Thread? = null;
 
     private val _auth: SourceAuth?;
     private val _captcha: SourceCaptchaData?;
@@ -240,7 +252,55 @@ open class JSClient : IPlatformClient {
         return null;
     }
 
+    /**
+     * Starts initialization on a background thread and returns immediately, so that several
+     * plugins can warm up in parallel. Failures are not thrown here - call awaitInitialized() to
+     * block on the result, which every entry point into this client does via isBusyWith.
+     */
     override fun initialize() {
+        startInitialization();
+    }
+
+    private fun startInitialization(): Deferred<Unit> {
+        synchronized(_initializeLock) {
+            _initializeDeferred?.let { return it };
+
+            val deferred = _initializeScope.async {
+                _initializingThread = Thread.currentThread();
+                try {
+                    performInitialization();
+                    _initializeCompleted = true;
+                }
+                catch (ex: Throwable) {
+                    Logger.e(TAG, "Plugin ${config.name} failed to initialize", ex);
+                    //Drop the failed attempt so a later caller retries, instead of the client
+                    //staying permanently wedged behind a deferred that already failed.
+                    synchronized(_initializeLock) { _initializeDeferred = null };
+                    throw ex;
+                }
+                finally {
+                    _initializingThread = null;
+                }
+            };
+            _initializeDeferred = deferred;
+            return deferred;
+        }
+    }
+
+    /**
+     * Blocks until initialization has finished, rethrowing whatever it failed with.
+     */
+    override fun awaitInitialized() {
+        if (_initializeCompleted)
+            return;
+        //Initialization calls back into this client, and awaiting on the thread running it would
+        //deadlock against itself.
+        if (_initializingThread === Thread.currentThread())
+            return;
+        runBlocking { startInitialization().await() };
+    }
+
+    private fun performInitialization() {
         if (_initialized) return
 
         plugin.start();
@@ -289,20 +349,23 @@ open class JSClient : IPlatformClient {
     }
 
     @JSDocs(0, "source.enable()", "Called when the plugin is enabled/started")
-    fun enable() = isBusyWith("enable") {
-        if(!_initialized)
-            initialize();
-        for(toDeclare in declareOnEnable) {
-            plugin.execute("var ${toDeclare.key} = " + Json.encodeToString(toDeclare.value));
-        }
-        plugin.execute("source.enable(${Json.encodeToString(config)}, parseSettings(${Json.encodeToString(descriptor.getSettingsWithDefaults())}), ${Json.encodeToString(_injectedSaveState)})");
+    fun enable() {
+        //Initialization runs on its own thread and takes the plugin's busy lock on the way, so it
+        //has to be finished before we take that lock here, or the two would wait on each other.
+        awaitInitialized();
+        isBusyWith("enable") {
+            for(toDeclare in declareOnEnable) {
+                plugin.execute("var ${toDeclare.key} = " + Json.encodeToString(toDeclare.value));
+            }
+            plugin.execute("source.enable(${Json.encodeToString(config)}, parseSettings(${Json.encodeToString(descriptor.getSettingsWithDefaults())}), ${Json.encodeToString(_injectedSaveState)})");
 
-        if(declareOnEnable.containsKey("__reloadData")) {
-            Logger.i(TAG, "Plugin [${config.name}] enabled with reload data: ${declareOnEnable["__reloadData"]}");
-            _usedReloadData = declareOnEnable["__reloadData"];
-            declareOnEnable.remove("__reloadData");
+            if(declareOnEnable.containsKey("__reloadData")) {
+                Logger.i(TAG, "Plugin [${config.name}] enabled with reload data: ${declareOnEnable["__reloadData"]}");
+                _usedReloadData = declareOnEnable["__reloadData"];
+                declareOnEnable.remove("__reloadData");
+            }
+            _enabled = true;
         }
-        _enabled = true;
     }
     @JSDocs(1, "source.saveState()", "Provide a string that is passed to enable for quicker startup of multiple instances")
     fun saveState(): String? = isBusyWith("saveState") {
@@ -322,6 +385,10 @@ open class JSClient : IPlatformClient {
         if(_initialized)
             _plugin.stop();
         _initialized = false;
+        _initializeCompleted = false;
+        synchronized(_initializeLock) {
+            _initializeDeferred = null;
+        }
 
         onDisabled.emit(this);
     }
@@ -818,6 +885,11 @@ open class JSClient : IPlatformClient {
 
     fun <T> isBusyWith(actionName: String, handle: ()->T): T {
         //val busyId = kotlin.random.Random.nextInt(9999);
+        //Initialization is asynchronous, so every entry point has to make sure it finished before
+        //touching the plugin. enable/initialize drive initialization themselves. This only waits,
+        //it deliberately does not enable a client that was disabled.
+        if (actionName != "enable" && actionName != "initialize")
+            awaitInitialized();
         return busy {
             try {
                 _busyAction = actionName;

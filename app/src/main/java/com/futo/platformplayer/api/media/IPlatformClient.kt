@@ -30,6 +30,12 @@ interface IPlatformClient {
     val capabilities: PlatformClientCapabilities;
 
     fun initialize();
+
+    /**
+     * Blocks until initialize() has finished, rethrowing whatever it failed with.
+     * Clients that initialize synchronously have nothing to wait for.
+     */
+    fun awaitInitialized() {}
     fun disable();
 
     /**
