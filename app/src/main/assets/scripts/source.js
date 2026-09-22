@@ -425,6 +425,8 @@ class VideoUrlWidevineSource extends VideoUrlSource {
         this.plugin_type = "VideoUrlWidevineSource";
 
         this.licenseUri = obj.licenseUri;
+        if(obj.serviceCertificate)
+            this.serviceCertificate = obj.serviceCertificate;
         if(obj.getLicenseRequestExecutor)
             this.getLicenseRequestExecutor = obj.getLicenseRequestExecutor;
     }
@@ -462,6 +464,8 @@ class AudioUrlWidevineSource extends AudioUrlSource {
         this.plugin_type = "AudioUrlWidevineSource";
 
         this.licenseUri = obj.licenseUri;
+        if(obj.serviceCertificate)
+            this.serviceCertificate = obj.serviceCertificate;
         if(obj.getLicenseRequestExecutor)
             this.getLicenseRequestExecutor = obj.getLicenseRequestExecutor;
 
@@ -518,6 +522,18 @@ class HLSSource {
         this.original = obj?.original;
     }
 }
+class HLSWidevineSource extends HLSSource {
+    constructor(obj) {
+        super(obj);
+        this.plugin_type = "HLSWidevineSource";
+
+        this.licenseUri = obj.licenseUri;
+        if(obj.serviceCertificate)
+            this.serviceCertificate = obj.serviceCertificate;
+        if(obj.getLicenseRequestExecutor)
+            this.getLicenseRequestExecutor = obj.getLicenseRequestExecutor;
+    }
+}
 class DashSource {
     constructor(obj) {
         obj = obj ?? {};
@@ -539,6 +555,8 @@ class DashWidevineSource extends DashSource {
         this.plugin_type = "DashWidevineSource";
 
         this.licenseUri = obj.licenseUri;
+        if(obj.serviceCertificate)
+            this.serviceCertificate = obj.serviceCertificate;
         if(obj.getLicenseRequestExecutor)
             this.getLicenseRequestExecutor = obj.getLicenseRequestExecutor;
     }
@@ -557,6 +575,35 @@ class DashManifestRawSource {
         if(obj.requestModifier)
             this.requestModifier = obj.requestModifier;
         this.original = obj?.original;
+    }
+}
+
+class UMPSource {
+    constructor(obj) {
+        obj = obj ?? {};
+        this.plugin_type = "UMPSource";
+        this.name = obj.name ?? "UMP";
+        this.url = obj.url;
+        this.ustreamerConfig = obj.ustreamerConfig;
+        this.videoId = obj.videoId ?? "";
+        this.isLive = obj.isLive ?? false;
+        this.duration = obj.duration ?? 0;
+        this.width = obj.width ?? 0;
+        this.height = obj.height ?? 0;
+        this.priority = obj.priority ?? false;
+        this.language = obj.language;
+        this.original = obj.original;
+        this.clientName = obj.clientName ?? 1;
+        this.clientVersion = obj.clientVersion ?? "2.20250923.08.00";
+        this.osName = obj.osName ?? "Windows";
+        this.osVersion = obj.osVersion ?? "10.0";
+        this.videoFormats = obj.videoFormats ?? [];
+        this.audioFormats = obj.audioFormats ?? [];
+        this.poToken = obj.poToken;
+        if(obj.getPoToken)
+            this.getPoToken = obj.getPoToken;
+        if(obj.requestModifier)
+            this.requestModifier = obj.requestModifier;
     }
 }
 

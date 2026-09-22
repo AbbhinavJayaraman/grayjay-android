@@ -38,6 +38,7 @@ import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.TrackGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.ui.PlayerControlView
@@ -86,6 +87,12 @@ import com.futo.platformplayer.api.media.platforms.js.JSClient
 import com.futo.platformplayer.api.media.platforms.js.SourcePluginConfig
 import com.futo.platformplayer.api.media.platforms.js.models.JSVideoDetails
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSSource
+import com.futo.platformplayer.api.media.platforms.js.models.sources.JSUMPSource
+import com.futo.platformplayer.sabr.CastSupersededException
+import com.futo.platformplayer.sabr.SabrBlockedException
+import com.futo.platformplayer.sabr.SabrFormatSubstitutedException
+import com.futo.platformplayer.sabr.SabrReloadRequiredException
+import com.futo.platformplayer.sabr.SabrSession
 import com.futo.platformplayer.api.media.structures.IPager
 import com.futo.platformplayer.casting.CastConnectionState
 import com.futo.platformplayer.casting.StateCasting
@@ -130,6 +137,7 @@ import com.futo.platformplayer.stores.StringStorage
 import com.futo.platformplayer.stores.db.types.DBHistory
 import com.futo.platformplayer.sync.internal.GJSyncOpcodes
 import com.futo.platformplayer.sync.models.SendToDevicePackage
+import com.futo.platformplayer.sabr.SabrCodecs
 import com.futo.platformplayer.toHumanBitrate
 import com.futo.platformplayer.toHumanBytesSize
 import com.futo.platformplayer.toHumanNowDiffString
@@ -311,6 +319,8 @@ class VideoDetailView : ConstraintLayout {
     private var _lastVideoSource: IVideoSource? = null;
     private var _lastAudioSource: IAudioSource? = null;
     private var _lastSubtitleSource: ISubtitleSource? = null;
+
+    private var _castVideoHeight: Int = -1;
     private var _isCasting: Boolean = false;
 
     var isPlaying: Boolean = false
@@ -460,26 +470,34 @@ class VideoDetailView : ConstraintLayout {
             fragment.navigate<VideoDetailFragment>(it.targetUrl);
         };
 
-        _container_content_liveChat.onUrlClick.subscribe { uri ->
+        _container_content_liveChat.onUrlClick.subscribe { uri, window ->
+            val openExternally = { target: Uri ->
+                Intent(Intent.ACTION_VIEW, target).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    context.startActivity(this)
+                }
+            }
+            val openFallback = { target: Uri ->
+                val scheme = target.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    _container_content_liveChat.loadInChat(target, window)
+                } else {
+                    openExternally(target)
+                }
+            }
             val c = context
             if (c is MainActivity) {
                 fragment.lifecycleScope.launch(Dispatchers.Main) {
                     try {
                         if (!c.handleUrl(uri.toString())) {
-                            Intent(Intent.ACTION_VIEW, uri).apply {
-                                addCategory(Intent.CATEGORY_BROWSABLE)
-                                context.startActivity(this)
-                            }
+                            openFallback(uri)
                         }
                     } catch (e: Throwable) {
-                        Log.e(TAG, "Failed to handle live chat URL")
+                        Logger.e(TAG, "Failed to handle live chat URL", e)
                     }
                 }
             } else {
-                Intent(Intent.ACTION_VIEW, uri).apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    context.startActivity(this)
-                }
+                openFallback(uri)
             }
         }
 
@@ -708,6 +726,8 @@ class VideoDetailView : ConstraintLayout {
         if (!isInEditMode) {
             StateCasting.instance.onActiveDeviceConnectionStateChanged.subscribe(this) { device, connectionState ->
                 if (_onPauseCalled) {
+                    if (connectionState == CastConnectionState.DISCONNECTED && _isCasting)
+                        _pendingCastDisconnect = true;
                     return@subscribe;
                 }
 
@@ -718,10 +738,7 @@ class VideoDetailView : ConstraintLayout {
                         setCastEnabled(true);
                     }
                     CastConnectionState.DISCONNECTED -> {
-                        loadCurrentVideo(lastPositionMilliseconds, playWhenReady = device.isPlaying);
-                        updatePillButtonVisibilities();
-                        setCastEnabled(false);
-
+                        applyCastDisconnect(device.isPlaying);
                     }
                     else -> {}
                 }
@@ -1197,6 +1214,10 @@ class VideoDetailView : ConstraintLayout {
         Logger.v(TAG, "onResume");
         _onPauseCalled = false;
 
+        val hadPendingCastDisconnect = _pendingCastDisconnect;
+        if (hadPendingCastDisconnect)
+            applyCastDisconnect(true);
+
         val wasLoginCall = isLoginStop;
         isLoginStop = false;
 
@@ -1215,8 +1236,10 @@ class VideoDetailView : ConstraintLayout {
             _didStop = false;
             Logger.i(TAG, "loadCurrentVideo _lastPosition=${lastPositionMilliseconds}");
             StatePlayer.instance.startOrUpdateMediaSession(context, video);
-            loadCurrentVideo(lastPositionMilliseconds);
-            handlePause();
+            if (!_isCasting) {
+                loadCurrentVideo(lastPositionMilliseconds);
+                handlePause();
+            }
         }
 
         if(_player.isAudioMode) {
@@ -1291,6 +1314,7 @@ class VideoDetailView : ConstraintLayout {
         _commentsList.cancel();
         _player.clear();
         _player.changePlayer(null);
+        StateCasting.instance.releaseCastProxyIfIdle();
         _cast.cleanup();
         _container_content_replies.cleanup();
         _container_content_queue.cleanup();
@@ -1339,6 +1363,7 @@ class VideoDetailView : ConstraintLayout {
         _lastVideoSource = null;
         _lastAudioSource = null;
         _lastSubtitleSource = null;
+        resetCastState();
         clearChapters()
     }
     fun setVideo(url: String, resumeSeconds: Long = 0, playWhenReady: Boolean = true) {
@@ -1504,6 +1529,7 @@ class VideoDetailView : ConstraintLayout {
             _lastVideoSource = null;
             _lastAudioSource = null;
             _lastSubtitleSource = null;
+            resetCastState();
 
             Logger.i(TAG, "_didTriggerDatasourceErrorCount reset to 0 because new video")
             _didTriggerDatasourceErrorCount = 0;
@@ -2049,7 +2075,7 @@ class VideoDetailView : ConstraintLayout {
     }
 
     //Source Loads
-    private fun loadCurrentVideo(resumePositionMs: Long = 0, playWhenReady: Boolean = true) {
+    private fun loadCurrentVideo(resumePositionMs: Long = 0, playWhenReady: Boolean = true, forceLocal: Boolean = false) {
         _didStop = false;
 
         val video = (videoLocal ?: video) ?: return;
@@ -2066,7 +2092,8 @@ class VideoDetailView : ConstraintLayout {
                 return;
             }
 
-            val isCasting = StateCasting.instance.isCasting
+            val isCasting = StateCasting.instance.activeDevice?.connectionState == CastConnectionState.CONNECTED
+                && !forceLocal
             if (!isCasting) {
                 setCastEnabled(false);
 
@@ -2119,9 +2146,13 @@ class VideoDetailView : ConstraintLayout {
                 }
             }
             else {
+                val sabrState = if (videoSource is JSUMPSource && !_isCasting)
+                    _player.exportSabrState()
+                else null
+
                 fragment.lifecycleScope.launch(Dispatchers.Main) {
                     try {
-                        loadCurrentVideoCast(video, videoSource, audioSource, subtitleSource, resumePositionMs, Settings.instance.playback.getDefaultPlaybackSpeed().toDouble());
+                        loadCurrentVideoCast(video, videoSource, audioSource, subtitleSource, resumePositionMs, Settings.instance.playback.getDefaultPlaybackSpeed().toDouble(), sabrState);
                     } catch (e: Throwable) {
                         Logger.e(TAG, "loadCurrentVideo failed (casting)", e)
                     }
@@ -2142,12 +2173,83 @@ class VideoDetailView : ConstraintLayout {
             UIDialogs.showGeneralErrorDialog(context, context.getString(R.string.failed_to_load_media), ex);
         }
     }
-    private suspend fun loadCurrentVideoCast(video: IPlatformVideoDetails, videoSource: IVideoSource?, audioSource: IAudioSource?, subtitleSource: ISubtitleSource?, resumePositionMs: Long, speed: Double?) {
+    private suspend fun loadCurrentVideoCast(video: IPlatformVideoDetails, videoSource: IVideoSource?, audioSource: IAudioSource?, subtitleSource: ISubtitleSource?, resumePositionMs: Long, speed: Double?, sabrState: SabrSession.Transferable? = null) {
         Logger.i(TAG, "loadCurrentVideoCast(video=$video, videoSource=$videoSource, audioSource=$audioSource, resumePositionMs=$resumePositionMs)")
-        castIfAvailable(context.contentResolver, video, videoSource, audioSource, subtitleSource, resumePositionMs, speed)
+        castIfAvailable(context.contentResolver, video, videoSource, audioSource, subtitleSource, resumePositionMs, speed, sabrState)
     }
 
-    private suspend fun castIfAvailable(contentResolver: ContentResolver, video: IPlatformVideoDetails, videoSource: IVideoSource?, audioSource: IAudioSource?, subtitleSource: ISubtitleSource?, resumePositionMs: Long, speed: Double?) {
+    private fun handleSelectUmpCastQuality(height: Int) {
+        val video = video ?: return;
+        val device = StateCasting.instance.activeDevice ?: return;
+        if (device.connectionState != CastConnectionState.CONNECTED) return;
+
+        _castVideoHeight = height;
+        _slideUpOverlay?.hide();
+        fragment.lifecycleScope.launch(Dispatchers.Main) {
+            try {
+                castIfAvailable(context.contentResolver, video, _lastVideoSource, _lastAudioSource, _lastSubtitleSource,
+                    (device.expectedCurrentTime * 1000.0).toLong(), device.speed);
+            } catch (e: Throwable) {
+                Logger.e(TAG, "Failed to change UMP cast quality", e);
+            }
+        }
+    }
+
+    private var _castReloadCount = 0;
+
+    private fun handleCastTokenRejected(error: Throwable) {
+        val currentVideo = video;
+
+        val recoverable = error is SabrBlockedException || error is SabrReloadRequiredException;
+        if (!recoverable || currentVideo == null || currentVideo !is IPluginSourced) {
+            UIDialogs.appToast(when (error) {
+                is SabrFormatSubstitutedException -> "Casting stopped: the stream format is out of sync. Update your plugins."
+                else -> "Casting stopped: ${error.message ?: "stream failed"}"
+            });
+            fallBackToLocalPlayback(lastPositionMilliseconds);
+            return;
+        }
+
+        if (_castReloadCount >= CAST_MAX_RELOADS) {
+            UIDialogs.appToast("Casting stopped: YouTube keeps rejecting the playback token. Try reopening the video.");
+            fallBackToLocalPlayback(lastPositionMilliseconds);
+            return;
+        }
+        _castReloadCount++;
+
+        Logger.i(TAG, "Cast token rejected, re-fetching the source and re-casting (attempt $_castReloadCount)", error);
+        UIDialogs.toast("Casting: refreshing the stream ($_castReloadCount)");
+
+        val device = StateCasting.instance.activeDevice;
+        val resumeMs = if (device != null && device.expectedCurrentTime > 0.0)
+            (device.expectedCurrentTime * 1000.0).toLong() else _videoResumePositionMilliseconds;
+
+        fragment.lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val newDetails = StatePlatform.instance.getContentDetails(currentVideo.url, true).await();
+                if (newDetails !is IPlatformVideoDetails) return@launch;
+
+                val newVideoSource = newDetails.video.videoSources.firstOrNull { it is JSUMPSource }
+                    ?: VideoHelper.selectBestVideoSource(newDetails.video, -1, FutoVideoPlayerBase.PREFERED_VIDEO_CONTAINERS);
+
+                withContext(Dispatchers.Main) {
+                    video = newDetails;
+                    _lastVideoSource = newVideoSource;
+                }
+
+                castIfAvailable(context.contentResolver, newDetails, newVideoSource, _lastAudioSource,
+                    _lastSubtitleSource, resumeMs, device?.speed);
+            } catch (e: Throwable) {
+                Logger.e(TAG, "Failed to refresh the source for casting", e);
+                withContext(Dispatchers.Main) {
+                    UIDialogs.appToast("Casting stopped: could not refresh the stream.");
+                    fallBackToLocalPlayback(resumeMs);
+                }
+            }
+        }
+    }
+
+    private suspend fun castIfAvailable(contentResolver: ContentResolver, video: IPlatformVideoDetails, videoSource: IVideoSource?, audioSource: IAudioSource?, subtitleSource: ISubtitleSource?, resumePositionMs: Long, speed: Double?, sabrState: SabrSession.Transferable? = null) {
         try {
             val plugin = if (videoSource is JSSource) videoSource.getUnderlyingPlugin()
                 else if (audioSource is JSSource) audioSource.getUnderlyingPlugin()
@@ -2155,7 +2257,9 @@ class VideoDetailView : ConstraintLayout {
 
             val startId = plugin?.getUnderlyingPlugin()?.runtimeId
             try {
-                val castingSucceeded = StateCasting.instance.castIfAvailable(contentResolver, video, videoSource, audioSource, subtitleSource, resumePositionMs, speed, onLoading = {
+                val castingSucceeded = StateCasting.instance.castIfAvailable(contentResolver, video, videoSource, audioSource, subtitleSource, resumePositionMs, speed, _castVideoHeight, sabrState, onError = { e ->
+                    handleCastTokenRejected(e)
+                }, onLoading = {
                     _cast.setLoading(it)
                 }, onLoadingEstimate = {
                     _cast.setLoading(it)
@@ -2166,6 +2270,10 @@ class VideoDetailView : ConstraintLayout {
                         _cast.setVideoDetails(video, resumePositionMs / 1000);
                         setCastEnabled(true);
                     }
+                }
+                else {
+                    Logger.w(TAG, "Casting did not start; restoring local playback")
+                    withContext(Dispatchers.Main) { fallBackToLocalPlayback(resumePositionMs) }
                 }
             } catch (e: ScriptReloadRequiredException) {
                 Log.i(TAG, "Reload required exception", e)
@@ -2179,9 +2287,52 @@ class VideoDetailView : ConstraintLayout {
                     fetchVideo()
                 });
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: CastSupersededException) {
+            Logger.i(TAG, "Cast superseded while preparing; leaving the newer one alone")
         } catch (e: Throwable) {
             Logger.e(TAG, "loadCurrentVideoCast", e)
+            withContext(Dispatchers.Main) {
+                if (StateCasting.instance.activeDevice != null) {
+                    UIDialogs.appToast(when (e) {
+                        is SabrFormatSubstitutedException -> "Casting failed: the stream format is out of sync. Update your plugins."
+                        is SabrBlockedException -> "Casting failed: YouTube rejected the playback token. Reload the video and try again."
+                        else -> "Casting failed: ${e.message ?: e.javaClass.simpleName}"
+                    })
+                }
+                fallBackToLocalPlayback(resumePositionMs)
+            }
         }
+    }
+
+    private fun fallBackToLocalPlayback(resumePositionMs: Long) {
+        _cast.setLoading(false)
+
+        if (_lastVideoSource !is JSUMPSource) {
+            Logger.i(TAG, "Cast failed for a non-UMP source; staying in cast mode")
+            return
+        }
+
+        if (!_isCasting && StateCasting.instance.activeDevice == null) {
+            Logger.i(TAG, "Not falling back; the disconnect handler already restored local playback")
+            return
+        }
+
+        val device = StateCasting.instance.activeDevice
+        if (device != null && device.connectionState == CastConnectionState.CONNECTED) {
+            Logger.i(TAG, "Casting failed; disconnecting from ${device.name}")
+            try {
+                device.disconnect()
+            } catch (e: Throwable) {
+                Logger.w(TAG, "Failed to disconnect; staying in cast mode", e)
+                return
+            }
+        }
+
+        _pendingCastDisconnect = false
+        setCastEnabled(false)
+        loadCurrentVideo(resumePositionMs, forceLocal = true)
     }
 
     //Events
@@ -2197,29 +2348,33 @@ class VideoDetailView : ConstraintLayout {
             }
         }
         //If LiveStream, set to end
-        if(videoSource is IDashManifestSource || videoSource is IHLSManifestSource) {
-            if (video?.isLive == true) {
+        if(videoSource is IDashManifestSource || videoSource is IHLSManifestSource || videoSource is JSUMPSource) {
+            if (video?.isLive == true && videoSource !is JSUMPSource) {
                 _player.seekToEnd(6000);
             }
 
             val videoTracks = _player.exoPlayer?.player?.currentTracks?.groups?.firstOrNull { it.mediaTrackGroup.type == C.TRACK_TYPE_VIDEO }
-            val audioTracks = _player.exoPlayer?.player?.currentTracks?.groups?.firstOrNull { it.mediaTrackGroup.type == C.TRACK_TYPE_AUDIO }
+            val audioTracks = _player.exoPlayer?.player?.currentTracks?.groups?.filter { it.mediaTrackGroup.type == C.TRACK_TYPE_AUDIO } ?: listOf();
 
             val videoTrackFormats = mutableListOf<Format>();
-            val audioTrackFormats = mutableListOf<Format>();
+            val audioTrackOptions = mutableListOf<AudioTrackOption>();
 
             if(videoTracks != null) {
                 for (i in 0 until videoTracks.mediaTrackGroup.length)
                     videoTrackFormats.add(videoTracks.mediaTrackGroup.getFormat(i));
             }
-            if(audioTracks != null) {
-                for (i in 0 until audioTracks.mediaTrackGroup.length)
-                    audioTrackFormats.add(audioTracks.mediaTrackGroup.getFormat(i));
+            for(audioTrack in audioTracks) {
+                for (i in 0 until audioTrack.mediaTrackGroup.length)
+                    audioTrackOptions.add(AudioTrackOption(audioTrack.mediaTrackGroup, i, audioTrack.mediaTrackGroup.getFormat(i)));
             }
 
             updateQualityFormatsOverlay(
                 videoTrackFormats.distinctBy { it.height }.sortedByDescending { it.height },
-                audioTrackFormats.distinctBy { it.bitrate }.sortedByDescending { it.bitrate });
+                audioTrackOptions
+                    .distinctBy { listOf(it.format.label, it.format.language, it.format.bitrate, it.format.roleFlags) }
+                    .sortedWith(compareBy<AudioTrackOption> { it.format.language ?: "" }
+                        .thenBy { it.format.roleFlags }
+                        .thenByDescending { it.format.bitrate }));
         }
 
         _layoutPlayerContainer.post {
@@ -2322,7 +2477,19 @@ class VideoDetailView : ConstraintLayout {
         _overlay_quality_selector?.selectOption("audio", _lastAudioSource);
         _overlay_quality_selector?.selectOption("subtitles", _lastSubtitleSource);
 
-        if (_lastVideoSource is IDashManifestSource || _lastVideoSource is IHLSManifestSource) {
+        val castUmpSource = if (_isCasting)
+            (_lastVideoSource as? JSUMPSource)
+        else null;
+
+        if (castUmpSource != null) {
+            val selected = if (_castVideoHeight > 0)
+                StateCasting.instance.previewCastVideoFormat(castUmpSource, _castVideoHeight)
+            else null;
+
+            if (selected != null) _overlay_quality_selector?.selectOption("video", selected)
+            else _overlay_quality_selector?.selectOption("video", "auto");
+        }
+        else if (_lastVideoSource is IDashManifestSource || _lastVideoSource is IHLSManifestSource || _lastVideoSource is JSUMPSource) {
 
             val videoTracks =
                 _player.exoPlayer?.player?.currentTracks?.groups?.firstOrNull { it.mediaTrackGroup.type == C.TRACK_TYPE_VIDEO }
@@ -2419,12 +2586,23 @@ class VideoDetailView : ConstraintLayout {
 
 
     //Quality Selector data
-    private fun updateQualityFormatsOverlay(liveStreamVideoFormats : List<Format>?, liveStreamAudioFormats : List<Format>?) {
+    @UnstableApi
+    private class AudioTrackOption(val group: TrackGroup, val index: Int, val format: Format);
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun audioTrackLabel(format: Format): String {
+        format.label?.let { return it };
+        val parts = listOfNotNull(format.language, if(format.bitrate > 0) "${format.bitrate / 1000}kbps" else null);
+        return if(parts.isNotEmpty()) parts.joinToString(" ")
+            else format.containerMimeType ?: format.bitrate.toString();
+    }
+
+    private fun updateQualityFormatsOverlay(liveStreamVideoFormats : List<Format>?, liveStreamAudioFormats : List<AudioTrackOption>?) {
         val v = video ?: return;
         updateQualitySourcesOverlay(v, videoLocal, liveStreamVideoFormats, liveStreamAudioFormats);
     }
     @androidx.annotation.OptIn(UnstableApi::class)
-    private fun updateQualitySourcesOverlay(videoDetails: IPlatformVideoDetails?, videoLocal: VideoLocal? = null, liveStreamVideoFormats: List<Format>? = null, liveStreamAudioFormats: List<Format>? = null) {
+    private fun updateQualitySourcesOverlay(videoDetails: IPlatformVideoDetails?, videoLocal: VideoLocal? = null, liveStreamVideoFormats: List<Format>? = null, liveStreamAudioFormats: List<AudioTrackOption>? = null) {
         Logger.i(TAG, "updateQualitySourcesOverlay");
 
         val video: IPlatformVideoDetails?;
@@ -2460,6 +2638,10 @@ class VideoDetailView : ConstraintLayout {
                 localSubtitleSources = null;
             }
         }
+
+        val castUmpSource = if (_isCasting)
+            (_lastVideoSource as? JSUMPSource)
+        else null;
 
         val doDedup = Settings.instance.playback.simplifySources;
 
@@ -2594,27 +2776,51 @@ class VideoDetailView : ConstraintLayout {
                                 call = { handleSelectSubtitleTrack(it) })
                         }.toList().toTypedArray())
             else null,
-            if (liveStreamVideoFormats?.isEmpty() == false) SlideUpMenuGroup(
+            if (castUmpSource != null) SlideUpMenuGroup(
+                this.context, context.getString(R.string.stream_video), "video", (listOf(
+                    SlideUpMenuItem(this.context, R.drawable.ic_movie, "Auto", tag = "auto",
+                        call = { handleSelectUmpCastQuality(-1) })
+                ) + (castUmpSource.videoFormats
+                    .filter { it.height > 0 }
+                    .map { it.height }
+                    .distinct()
+                    .sortedDescending()
+                    .mapNotNull { height -> StateCasting.instance.previewCastVideoFormat(castUmpSource, height) }
+                    .distinct()
+                    .map { format ->
+                        SlideUpMenuItem(this.context, R.drawable.ic_movie, "${format.height}p",
+                            "${format.width}x${format.height}",
+                            SabrCodecs.codecName(format.codecs),
+                            tag = format, call = { handleSelectUmpCastQuality(format.height) });
+                    }))
+            )
+            else if (liveStreamVideoFormats?.isEmpty() == false) SlideUpMenuGroup(
                 this.context, context.getString(R.string.stream_video), "video", (listOf(
                     SlideUpMenuItem(this.context, R.drawable.ic_movie, "Auto", tag = "auto", call = { _player.selectVideoTrack(-1) })
                 ) + (liveStreamVideoFormats.map {
                     SlideUpMenuItem(this.context, R.drawable.ic_movie, it.label
                         ?: it.containerMimeType
-                        ?: it.bitrate.toString(), "${it.width}x${it.height}", tag = it, call = { _player.selectVideoTrack(it.height) });
+                        ?: it.bitrate.toString(), "${it.width}x${it.height}",
+                        it.codecs?.let { c -> SabrCodecs.codecName(c) } ?: "",
+                        tag = it, call = { _player.selectVideoTrack(it.height) });
                 }))
             )
             else null,
             if(liveStreamAudioFormats?.isEmpty() == false)
-                SlideUpMenuGroup(this.context, context.getString(R.string.stream_audio), "audio",
-                    *liveStreamAudioFormats
-                        .map {
+                SlideUpMenuGroup(this.context, context.getString(R.string.stream_audio), "audio", (listOf(
+                    SlideUpMenuItem(this.context, R.drawable.ic_music, "Auto", tag = "auto",
+                        call = { _player.clearAudioTrackSelection() })
+                ) + liveStreamAudioFormats
+                        .map { option ->
+                            val format = option.format;
                             SlideUpMenuItem(this.context,
                                 R.drawable.ic_music,
-                                "${it.label ?: it.containerMimeType} ${it.bitrate}",
+                                audioTrackLabel(format),
                                 "",
-                                tag = it,
-                                call = { _player.selectAudioTrack(it.bitrate) });
-                        }.toList().toTypedArray())
+                                format.codecs?.let { c -> SabrCodecs.codecName(c) } ?: "",
+                                tag = option,
+                                call = { _player.selectAudioTrack(option.group, option.index) });
+                        }))
             else null,
             if(languageFilters != null) languageFilters else null,
             if(bestVideoSources.isNotEmpty())
@@ -2798,9 +3004,11 @@ class VideoDetailView : ConstraintLayout {
         fragment.lifecycleScope.launch(Dispatchers.Main) {
             try {
                 val d = StateCasting.instance.activeDevice;
-                if (d != null && d.connectionState == CastConnectionState.CONNECTED)
-                    castIfAvailable(context.contentResolver, video, _lastVideoSource, _lastAudioSource, toSet, (d.expectedCurrentTime * 1000.0).toLong(), d.speed);
-                else {
+                if (d != null && d.connectionState == CastConnectionState.CONNECTED) {
+                    if (!StateCasting.instance.changeSubtitleOnActiveCast(toSet)) {
+                        castIfAvailable(context.contentResolver, video, _lastVideoSource, _lastAudioSource, toSet, (d.expectedCurrentTime * 1000.0).toLong(), d.speed);
+                    }
+                } else {
                     _player.swapSubtitles(toSet);
                 }
             } catch (e: Throwable) {
@@ -2904,6 +3112,24 @@ class VideoDetailView : ConstraintLayout {
         }
     }
 
+    @Volatile private var _pendingCastDisconnect = false;
+
+    private fun applyCastDisconnect(playWhenReady: Boolean) {
+        _pendingCastDisconnect = false;
+        if (!_isCasting) return;
+        video?.let { StatePlayer.instance.startOrUpdateMediaSession(context, it) };
+        val resumeMs = if (video?.isLive == true) 0L else lastPositionMilliseconds;
+        loadCurrentVideo(resumeMs, playWhenReady = playWhenReady);
+        updatePillButtonVisibilities();
+        setCastEnabled(false);
+    }
+
+    private fun resetCastState() {
+        _castVideoHeight = -1;
+        _castReloadCount = 0;
+        _pendingCastDisconnect = false;
+    }
+
     private fun setCastEnabled(isCasting: Boolean) {
         Logger.i(TAG, "setCastEnabled(isCasting=$isCasting)")
 
@@ -2914,7 +3140,7 @@ class VideoDetailView : ConstraintLayout {
 
         if(isCasting) {
             setFullscreen(false);
-            _player.stop();
+            _player.stopAndReleaseSabrSession();
             _player.hideControls(false);
             _cast.visibility = View.VISIBLE;
         } else {
@@ -2994,6 +3220,10 @@ class VideoDetailView : ConstraintLayout {
             } else {
                 _slideUpOverlay = null;
             }
+        }
+
+        if (_container_content_current == _container_content_liveChat && _container_content_liveChat.returnToChat()) {
+            return true;
         }
 
         if (_container_content_current != _container_content_main) {
@@ -3631,6 +3861,7 @@ class VideoDetailView : ConstraintLayout {
 
 
     companion object {
+        private const val CAST_MAX_RELOADS = 3;
         const val TAG_ADD = "add";
         const val TAG_BACKGROUND = "background";
         const val TAG_DOWNLOAD = "download";

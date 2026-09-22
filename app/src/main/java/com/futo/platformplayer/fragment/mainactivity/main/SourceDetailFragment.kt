@@ -43,7 +43,6 @@ import kotlinx.serialization.json.Json
 
 class SourceDetailFragment : MainFragment() {
     override val isMainView : Boolean = true;
-    override val isTab: Boolean = true;
     override val hasBottomBar: Boolean get() = true;
 
     private var _view: SourceDetailView? = null;
@@ -660,6 +659,7 @@ class SourceDetailFragment : MainFragment() {
 
                     if (!response.isOk || response.body == null) {
                         Logger.w(TAG, "Failed to check for updates (sourceUrl=${sourceUrl}, response.isOk=${response.isOk}, response.body=${response.body}).");
+                        response.close();
                         withContext(Dispatchers.Main) { UIDialogs.toast(context.getString(R.string.failed_to_check_for_updates)); };
                         return@launch;
                     }

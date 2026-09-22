@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.futo.futopay.PaymentConfigurations
 import com.futo.futopay.PaymentManager
@@ -15,6 +16,7 @@ import com.futo.platformplayer.BuildConfig
 import com.futo.platformplayer.R
 import com.futo.platformplayer.UIDialogs
 import com.futo.platformplayer.activities.MainActivity
+import com.futo.platformplayer.applyBottomOverlayInsets
 import com.futo.platformplayer.fragment.mainactivity.main.SettingsFragment
 import com.futo.platformplayer.logging.Logger
 import com.futo.platformplayer.states.StatePayment
@@ -24,10 +26,10 @@ import com.futo.platformplayer.views.overlays.slideup.SlideUpMenuTextInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.max
 
 class BuyFragment : MainFragment() {
     override val isMainView : Boolean = true;
-    override val isTab: Boolean = false;
     override val hasBottomBar: Boolean get() = true;
 
     private var _view: BuyView? = null;
@@ -65,6 +67,8 @@ class BuyFragment : MainFragment() {
             _buttonPaid = findViewById(R.id.button_paid);
             _overlayLoading = findViewById(R.id.overlay_loading);
             _overlayPaying = findViewById(R.id.overlay_paying);
+
+            _overlayPaying.applyBottomOverlayInsets(WindowInsetsCompat.Type.ime());
 
             _paymentManager = PaymentManager(StatePayment.instance, fragment, _overlayPaying) { success, _, exception ->
                 if(success) {

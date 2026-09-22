@@ -17,6 +17,8 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
@@ -27,7 +29,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
+import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
+import androidx.media3.exoplayer.drm.MediaDrmCallback
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
 import androidx.media3.exoplayer.source.BehindLiveWindowException
@@ -52,9 +56,12 @@ import com.futo.platformplayer.api.media.models.streams.sources.IDashManifestSou
 import com.futo.platformplayer.api.media.models.streams.sources.IDashManifestWidevineSource
 import com.futo.platformplayer.api.media.models.streams.sources.IHLSManifestAudioSource
 import com.futo.platformplayer.api.media.models.streams.sources.IHLSManifestSource
+import com.futo.platformplayer.api.media.models.streams.sources.IHLSManifestWidevineAudioSource
+import com.futo.platformplayer.api.media.models.streams.sources.IHLSManifestWidevineSource
 import com.futo.platformplayer.api.media.models.streams.sources.IVideoSource
 import com.futo.platformplayer.api.media.models.streams.sources.IVideoUrlSource
 import com.futo.platformplayer.api.media.models.streams.sources.IVideoUrlWidevineSource
+import com.futo.platformplayer.api.media.models.streams.sources.IWidevineSource
 import com.futo.platformplayer.api.media.models.streams.sources.LocalAudioSource
 import com.futo.platformplayer.api.media.models.streams.sources.LocalVideoSource
 import com.futo.platformplayer.api.media.models.subtitles.ISubtitleSource
@@ -63,6 +70,9 @@ import com.futo.platformplayer.api.media.platforms.js.models.sources.JSAudioUrlR
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSDashManifestMergingRawSource
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSDashManifestRawAudioSource
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSDashManifestRawSource
+import com.futo.platformplayer.api.media.platforms.js.models.sources.JSUMPSource
+import com.futo.platformplayer.api.http.ManagedHttpClient
+import com.futo.platformplayer.sabr.media3.SabrMediaSource
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSHLSManifestAudioSource
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSSource
 import com.futo.platformplayer.api.media.platforms.js.models.sources.JSVideoUrlRangeSource
@@ -82,6 +92,7 @@ import com.futo.platformplayer.fragment.mainactivity.main.CreatorSearchResultsFr
 import com.futo.platformplayer.getNowDiffMiliseconds
 import com.futo.platformplayer.helpers.VideoHelper
 import com.futo.platformplayer.logging.Logger
+import com.futo.platformplayer.casting.StateCasting
 import com.futo.platformplayer.states.StateApp
 import com.futo.platformplayer.states.StatePlatform
 import com.futo.platformplayer.video.PlayerManager
@@ -109,7 +120,26 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
     var lastAudioSource: IAudioSource? = null
         private set;
 
-    private var _lastVideoMediaSource: MediaSource? = null;
+    @OptIn(UnstableApi::class)
+    private var _lastVideoMediaSource: MediaSource? = null
+        set(value) {
+            if (field === value) return;
+            (field as? SabrMediaSource)?.let { synchronized(_retiredSources) { _retiredSources.add(it) } };
+            field = value;
+        }
+
+    @OptIn(UnstableApi::class)
+    private val _retiredSources = mutableListOf<SabrMediaSource>();
+
+    @OptIn(UnstableApi::class)
+    private fun releaseRetiredSources() {
+        val retired = synchronized(_retiredSources) {
+            val copy = _retiredSources.toList();
+            _retiredSources.clear();
+            copy;
+        }
+        for (source in retired) source.releaseSession();
+    }
     private var _lastGeneratedDash: String? = null;
     private var _lastAudioMediaSource: MediaSource? = null;
     private var _lastSubtitleMediaSource: MediaSource? = null;
@@ -147,6 +177,8 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
     var targetTrackVideoHeight = -1
         private set
     private var _targetTrackAudioBitrate = -1
+    @get:OptIn(UnstableApi::class)
+    private var _targetTrackAudioOverride: TrackSelectionOverride? = null
 
     private var _toResume = false;
 
@@ -327,7 +359,20 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         updateTrackSelector();
     }
     fun selectAudioTrack(bitrate: Int) {
+        _targetTrackAudioOverride = null;
         _targetTrackAudioBitrate = bitrate;
+        updateTrackSelector();
+    }
+    @OptIn(UnstableApi::class)
+    fun selectAudioTrack(group: TrackGroup, index: Int) {
+        _targetTrackAudioBitrate = -1;
+        _targetTrackAudioOverride = TrackSelectionOverride(group, listOf(index));
+        updateTrackSelector();
+    }
+    @OptIn(UnstableApi::class)
+    fun clearAudioTrackSelection() {
+        _targetTrackAudioOverride = null;
+        _targetTrackAudioBitrate = -1;
         updateTrackSelector();
     }
     @OptIn(UnstableApi::class)
@@ -339,7 +384,11 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
                 .setMaxVideoSize(9999, targetTrackVideoHeight + 10);
         }
 
-        if(_targetTrackAudioBitrate > 0) {
+        val audioOverride = _targetTrackAudioOverride;
+        if(audioOverride != null) {
+            builder = builder.addOverride(audioOverride);
+        }
+        else if(_targetTrackAudioBitrate > 0) {
             builder = builder.setMaxAudioBitrate(_targetTrackAudioBitrate);
         }
 
@@ -398,8 +447,8 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         return withContext(Dispatchers.Main) {
             if (didSet)
                 return@withContext loadSelectedSources(play, resume)
-            else
-                return@withContext true
+            releaseRetiredSources()
+            return@withContext true
         }
     }
     suspend fun swapSource(videoSource: IVideoSource?, resume: Boolean = true, play: Boolean = true): Boolean {
@@ -412,8 +461,8 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         return withContext(Dispatchers.Main) {
             if (didSet)
                 return@withContext loadSelectedSources(play, resume);
-            else
-                return@withContext true;
+            releaseRetiredSources();
+            return@withContext true;
         }
     }
     suspend fun swapSource(audioSource: IAudioSource?, resume: Boolean = true, play: Boolean = true): Boolean {
@@ -485,6 +534,8 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
             is IDashManifestWidevineSource -> { swapVideoSourceDashWidevine(videoSource); true }
             is IDashManifestSource -> { swapVideoSourceDash(videoSource); true;}
             is JSDashManifestRawSource -> swapVideoSourceDashRaw(videoSource, play, resume, swapId);
+            is JSUMPSource -> { swapVideoSourceUMP(videoSource); true; }
+            is IHLSManifestWidevineSource -> { swapVideoSourceHLSWidevine(videoSource); true; }
             is IHLSManifestSource -> { swapVideoSourceHLS(videoSource); true; }
             is IVideoUrlWidevineSource -> { swapVideoSourceUrlWidevine(videoSource); true; }
             is IVideoUrlSource -> { swapVideoSourceUrl(videoSource); true; }
@@ -502,6 +553,7 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         val didSet = when(audioSource) {
             is LocalAudioSource -> {swapAudioSourceLocal(audioSource); true; }
             is JSAudioUrlRangeSource -> { swapAudioSourceUrlRange(audioSource); true; }
+            is IHLSManifestWidevineAudioSource -> { swapAudioSourceHLSWidevine(audioSource); true; }
             is JSHLSManifestAudioSource -> { swapAudioSourceHLS(audioSource); true; }
             is JSDashManifestRawAudioSource -> swapAudioSourceDashRaw(audioSource, play, resume, swapId);
             is IAudioUrlWidevineSource -> { swapAudioSourceUrlWidevine(audioSource); true; }
@@ -574,6 +626,43 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
             .createMediaSource(MediaItem.fromUri(videoSource.getVideoUrl()));
     }
     @OptIn(UnstableApi::class)
+    private fun createDrmCallback(source: IWidevineSource, dataSource: HttpDataSource.Factory): MediaDrmCallback {
+        val baseCallback = HttpMediaDrmCallback(source.licenseUri, dataSource)
+        if (!source.hasLicenseRequestExecutor)
+            return baseCallback
+
+        val executor = source.getLicenseRequestExecutor()
+        if (executor == null) {
+            Logger.w(TAG, "License request executor unavailable, falling back to direct license requests")
+            return baseCallback
+        }
+
+        return PluginMediaDrmCallback(baseCallback, executor, source.licenseUri)
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun createDrmSessionManager(source: IWidevineSource, callback: MediaDrmCallback): DefaultDrmSessionManager {
+        val builder = DefaultDrmSessionManager.Builder().setMultiSession(true)
+        val certificate = source.serviceCertificate
+        if (certificate != null) {
+            builder.setUuidAndExoMediaDrmProvider(C.WIDEVINE_UUID) { uuid ->
+                FrameworkMediaDrm.newInstance(uuid).apply {
+                    // Privacy mode: the CDM encrypts its client id with the provider certificate.
+                    // Both the privacyMode flag and the certificate are required; the flag alone
+                    // keeps plaintext client ids, the certificate alone is ignored on some CDMs.
+                    try {
+                        setPropertyString("privacyMode", "enable")
+                        setPropertyByteArray("serviceCertificate", certificate)
+                    } catch (e: Throwable) {
+                        Logger.w(TAG, "Failed to set Widevine service certificate, continuing without it", e)
+                    }
+                }
+            }
+        }
+        return builder.build(callback)
+    }
+
+    @OptIn(UnstableApi::class)
     private fun swapVideoSourceUrlWidevine(videoSource: IVideoUrlWidevineSource) {
         Logger.i(TAG, "Loading VideoSource [UrlWidevine]");
         val dataSource = if(videoSource is JSSource && videoSource.requiresCustomDatasource)
@@ -581,19 +670,11 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         else
             DefaultHttpDataSource.Factory().setUserAgent(DEFAULT_USER_AGENT)
 
-        val baseCallback = HttpMediaDrmCallback(videoSource.licenseUri, dataSource)
-
-        val callback = if (videoSource.hasLicenseRequestExecutor) {
-            PluginMediaDrmCallback(baseCallback, videoSource.getLicenseRequestExecutor()!!, videoSource.licenseUri)
-        } else {
-            baseCallback
-        }
+        val callback = createDrmCallback(videoSource, dataSource)
 
         _lastVideoMediaSource = ProgressiveMediaSource.Factory(dataSource)
             .setDrmSessionManagerProvider {
-                DefaultDrmSessionManager.Builder()
-                    .setMultiSession(true)
-                    .build(callback)
+                createDrmSessionManager(videoSource, callback)
             }
             .createMediaSource(
                 MediaItem.fromUri(videoSource.getVideoUrl())
@@ -616,16 +697,10 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
             if (videoSource is JSSource && (videoSource.requiresCustomDatasource)) videoSource.getHttpDataSourceFactory()
             else DefaultHttpDataSource.Factory().setUserAgent(DEFAULT_USER_AGENT)
 
-        val baseCallback = HttpMediaDrmCallback(videoSource.licenseUri, dataSource)
-
-        val callback = if (videoSource.hasLicenseRequestExecutor) {
-            PluginMediaDrmCallback(baseCallback, videoSource.getLicenseRequestExecutor()!!, videoSource.licenseUri)
-        } else {
-            baseCallback
-        }
+        val callback = createDrmCallback(videoSource, dataSource)
 
         _lastVideoMediaSource = DashMediaSource.Factory(dataSource).setDrmSessionManagerProvider {
-                DefaultDrmSessionManager.Builder().setMultiSession(true).build(callback)
+                createDrmSessionManager(videoSource, callback)
             }.createMediaSource(MediaItem.fromUri(videoSource.url))
     }
     @OptIn(UnstableApi::class)
@@ -724,6 +799,66 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
             .createMediaSource(MediaItem.fromUri(videoSource.url));
     }
 
+    @OptIn(UnstableApi::class)
+    private fun swapVideoSourceHLSWidevine(videoSource: IHLSManifestWidevineSource) {
+        Logger.i(TAG, "Loading VideoSource [HLSWidevine]");
+        val dataSource = if(videoSource is JSSource && videoSource.requiresCustomDatasource)
+            videoSource.getHttpDataSourceFactory()
+        else
+            DefaultHttpDataSource.Factory().setUserAgent(DEFAULT_USER_AGENT);
+
+        val callback = createDrmCallback(videoSource, dataSource)
+
+        _lastVideoMediaSource = HlsMediaSource.Factory(dataSource)
+            .setDrmSessionManagerProvider {
+                createDrmSessionManager(videoSource, callback)
+            }
+            .createMediaSource(MediaItem.fromUri(videoSource.url));
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun swapVideoSourceUMP(videoSource: JSUMPSource) {
+        Logger.i(TAG, "Loading VideoSource [UMP]");
+        val spec = videoSource.toStreamSpec({ ManagedHttpClient().apply {
+            user_agent = DEFAULT_USER_AGENT;
+            setCallTimeout(SABR_CALL_TIMEOUT_MS);
+            setReadTimeout(SABR_READ_TIMEOUT_MS);
+        } }, ownsClient = true);
+        val mediaItem = MediaItem.fromUri("sabr://${videoSource.videoId}");
+
+        val display = context.resources.displayMetrics;
+
+        val bandwidthBytesPerSec = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+            .getSingletonInstance(context).bitrateEstimate / 8;
+
+        _lastVideoMediaSource = SabrMediaSource.Factory(spec)
+            .setInitialStateProvider { StateCasting.instance.takeHandBackState(videoSource.videoId) }
+            .setBackoffListener { delayMs: Long? -> post { onSabrBackoff(delayMs) } }
+            .setViewport(maxOf(display.widthPixels, display.heightPixels),
+                minOf(display.widthPixels, display.heightPixels))
+            .setInitialBandwidth(bandwidthBytesPerSec)
+            .createMediaSource(mediaItem);
+        _lastAudioMediaSource = null;
+    }
+
+    @OptIn(UnstableApi::class)
+    fun exportSabrState(): com.futo.platformplayer.sabr.SabrSession.Transferable? =
+        (_lastVideoMediaSource as? SabrMediaSource)?.exportTransferable();
+
+    @OptIn(UnstableApi::class)
+    fun stopAndReleaseSabrSession() {
+        stop();
+        (_lastVideoMediaSource as? SabrMediaSource)?.releaseSession();
+    }
+
+    private fun onSabrBackoff(delayMs: Long?) {
+        if (lastVideoSource !is JSUMPSource) return;
+        if (delayMs != null && delayMs >= SABR_BACKOFF_UI_THRESHOLD_MS)
+            setLoading(delayMs.toInt());
+        else if (delayMs == null)
+            setLoading(false);
+    }
+
 
     //Audio loads
     @OptIn(UnstableApi::class)
@@ -790,6 +925,23 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         else
             DefaultHttpDataSource.Factory().setUserAgent(DEFAULT_USER_AGENT);
         _lastAudioMediaSource = HlsMediaSource.Factory(dataSource)
+            .createMediaSource(MediaItem.fromUri(audioSource.url));
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun swapAudioSourceHLSWidevine(audioSource: IHLSManifestWidevineAudioSource) {
+        Logger.i(TAG, "Loading AudioSource [HLSWidevine]");
+        val dataSource = if(audioSource is JSSource && audioSource.requiresCustomDatasource)
+            audioSource.getHttpDataSourceFactory()
+        else
+            DefaultHttpDataSource.Factory().setUserAgent(DEFAULT_USER_AGENT);
+
+        val callback = createDrmCallback(audioSource, dataSource)
+
+        _lastAudioMediaSource = HlsMediaSource.Factory(dataSource)
+            .setDrmSessionManagerProvider {
+                createDrmSessionManager(audioSource, callback)
+            }
             .createMediaSource(MediaItem.fromUri(audioSource.url));
     }
 
@@ -876,19 +1028,11 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         else
             DefaultHttpDataSource.Factory().setUserAgent(DEFAULT_USER_AGENT)
 
-        val baseCallback = HttpMediaDrmCallback(audioSource.licenseUri, dataSource)
-
-        val callback = if (audioSource.hasLicenseRequestExecutor) {
-            PluginMediaDrmCallback(baseCallback, audioSource.getLicenseRequestExecutor()!!, audioSource.licenseUri)
-        } else {
-            baseCallback
-        }
+        val callback = createDrmCallback(audioSource, dataSource)
 
         _lastAudioMediaSource = ProgressiveMediaSource.Factory(dataSource)
             .setDrmSessionManagerProvider {
-                DefaultDrmSessionManager.Builder()
-                    .setMultiSession(true)
-                    .build(callback)
+                createDrmSessionManager(audioSource, callback)
             }
             .createMediaSource(
                 MediaItem.fromUri(audioSource.getAudioUrl())
@@ -932,11 +1076,14 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         beforeSourceChanged();
 
         val source = mergeMediaSources(sourceVideo, sourceAudio, sourceSubs);
-        if(source == null)
+        if(source == null) {
+            releaseRetiredSources();
             return false;
+        }
         _mediaSource = source;
 
         reloadMediaSource(play, resume);
+        releaseRetiredSources();
         return true;
     }
 
@@ -986,6 +1133,7 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
         _swapIdVideo.incrementAndGet()
         _swapIdAudio.incrementAndGet()
         _lastVideoMediaSource = null;
+        releaseRetiredSources();
         _lastAudioMediaSource = null;
         _lastSubtitleMediaSource = null;
         _mediaSource = null;
@@ -1081,6 +1229,9 @@ abstract class FutoVideoPlayerBase : RelativeLayout {
 
     companion object {
         val DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; rv:91.0) Gecko/20100101 Firefox/91.0";
+        private const val SABR_BACKOFF_UI_THRESHOLD_MS = 1500L;
+        const val SABR_CALL_TIMEOUT_MS = 0L;
+        const val SABR_READ_TIMEOUT_MS = 30000L;
 
         val PREFERED_VIDEO_CONTAINERS_MP4Pref = arrayOf("video/mp4", "video/webm", "video/3gpp");
         val PREFERED_VIDEO_CONTAINERS_WEBMPref = arrayOf("video/webm", "video/mp4", "video/3gpp");
